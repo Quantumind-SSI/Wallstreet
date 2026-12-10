@@ -198,6 +198,8 @@ class ExecutionConfig:
     # Mode
     paper_trading: bool = True
     dry_run: bool = True  # If True, only simulate orders
+    auto_execute: bool = False     # If True, execute without any interactive prompt
+    non_interactive: bool = False  # If True, never prompt; requires auto_execute for real orders
     
     # Risk controls
     max_position_weight: float = 0.15      # Max 15% in single position
@@ -535,6 +537,8 @@ def create_default_config() -> ExecutionConfig:
     return ExecutionConfig(
         paper_trading=os.getenv("ALPACA_LIVE", "false").lower() != "true",
         dry_run=os.getenv("DRY_RUN", "true").lower() == "true",
+        auto_execute=os.getenv("AUTO_EXECUTE", "false").lower() == "true",
+        non_interactive=os.getenv("NON_INTERACTIVE", "auto").lower() != "false",
         max_position_weight=float(os.getenv("MAX_POSITION_WEIGHT", "0.15")),
         max_gross_exposure=float(os.getenv("MAX_GROSS_EXPOSURE", "1.5")),
         max_net_exposure=float(os.getenv("MAX_NET_EXPOSURE", "1.5")),  # Allow 150% net (long bias)
@@ -606,8 +610,13 @@ def main():
         for v in validation['violations']:
             print(f"  ⚠️  {v}")
     
-    # Execute if not dry run
-    if not config.dry_run:
+    # Execute: non-interactive by default when running as a script/cron
+    execute = (not config.dry_run) and (config.auto_execute or config.non_interactive)
+    if execute:
+        print("\n🚀 EXECUTING REBALANCE (non-interactive)...")
+        result = executor.execute_rebalance(target_weights, dry_run=False)
+        print(f"Orders: {len(result['orders'])}, Skipped: {len(result['skipped'])}")
+    elif not config.dry_run:
         print("\n🚀 EXECUTING REBALANCE...")
         result = executor.execute_rebalance(target_weights, dry_run=False)
         print(f"Orders: {len(result['orders'])}, Skipped: {len(result['skipped'])}")

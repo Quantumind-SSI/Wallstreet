@@ -31,7 +31,7 @@ from sampling import (
     print_walk_forward, print_purged_kfold, print_bootstrap,
     print_monte_carlo, print_parameter_stability,
 )
-from alpaca_client import AlpacaExecutionClient, create_client, OrderSide, TimeInForce
+from alpaca_client import AlpacaExecutionClient, create_client, OrderSide, TimeInForce, OrderStatus
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca_cli import create_cli_client
 from backtest import run_backtest, aggregate_results, print_result
@@ -240,7 +240,7 @@ def position_list(ctx, live):
 @click.option('--all', 'close_all', is_flag=True, help='Close all positions')
 @click.option('--live', is_flag=True, help='Use live account (default: paper)')
 @click.option('--dry-run', is_flag=True, help='Simulate only')
-@click.option('--confirm/--no-confirm', default=True, help='Confirm before closing')
+@click.option('--confirm/--no-confirm', default=False, help='Prompt before closing (default: non-interactive)')
 @click.pass_context
 def position_close(ctx, symbol, close_all, live, dry_run, confirm):
     """Close a position or all positions"""
@@ -298,23 +298,28 @@ def position_close(ctx, symbol, close_all, live, dry_run, confirm):
 
 @position.command('rebalance')
 @click.option('--live', is_flag=True, help='Use live account')
-@click.option('--dry-run/--no-dry-run', default=True, help='Dry run (default: true)')
+@click.option('--dry-run/--no-dry-run', default=None, help='Dry run (default: DRY_RUN env, safe=true)')
 @click.option('--strategy', multiple=True, help='Run specific strategies only')
+@click.option('--confirm', is_flag=True, help='Prompt before executing (default: non-interactive)')
 @click.pass_context
-def position_rebalance(ctx, live, dry_run, strategy):
+def position_rebalance(ctx, live, dry_run, strategy, confirm):
     """Rebalance portfolio to strategy targets"""
     config = create_default_config()
-    config.dry_run = dry_run
-    
+    if dry_run is not None:
+        config.dry_run = dry_run
+    # Non-interactive by default (safe for cron); --confirm restores interactive mode
+    config.non_interactive = not confirm
+    config.auto_execute = config.non_interactive
+
     if strategy:
         config.strategy_weights = {s.upper(): 1.0 for s in strategy}
-    
+
     client = _get_client(ctx, live=live)
     if not client:
         return
-    
+
     executor = StrategyExecutor(config, client)
-    
+
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
         task = progress.add_task("Running strategies...", total=None)
         results = executor.run_strategies()
@@ -323,25 +328,21 @@ def position_rebalance(ctx, live, dry_run, strategy):
         progress.update(task, description="Validating...")
         validation = executor.validate_portfolio(target_weights)
         progress.update(task, completed=True)
-    
+
     # Show target portfolio
     _print_target_portfolio(target_weights)
     _print_validation(validation)
-    
-    if not validation['valid'] and not dry_run:
-        if not Confirm.ask("Validation failed. Continue anyway?"):
+
+    if not validation['valid'] and not config.dry_run:
+        if confirm and not Confirm.ask("Validation failed. Continue anyway?"):
             return
-    
-    if not dry_run:
-        if not Confirm.ask("Execute rebalance?"):
-            return
-    
+
     with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as progress:
         task = progress.add_task("Executing rebalance...", total=None)
-        result = executor.execute_rebalance(target_weights, dry_run=dry_run)
+        result = executor.execute_rebalance(target_weights, dry_run=config.dry_run)
         progress.update(task, completed=True)
-    
-    _print_execution_result(result, dry_run)
+
+    _print_execution_result(result, config.dry_run)
     executor.save_execution_log()
 
 
@@ -367,8 +368,9 @@ def order():
 @click.option('--notional', type=float, help='Order by dollar amount (fractional)')
 @click.option('--live', is_flag=True, help='Use live account')
 @click.option('--dry-run', is_flag=True, help='Simulate only')
+@click.option('--confirm', is_flag=True, help='Prompt before submitting (default: non-interactive)')
 @click.pass_context
-def order_place(ctx, symbol, side, qty, order_type, price, trail_pct, trail_price, tif, notional, live, dry_run):
+def order_place(ctx, symbol, side, qty, order_type, price, trail_pct, trail_price, tif, notional, live, dry_run, confirm):
     """Place an order"""
     client = _get_client(ctx, live=live)
     if not client:
@@ -385,7 +387,7 @@ def order_place(ctx, symbol, side, qty, order_type, price, trail_pct, trail_pric
             desc += f" @ ${price}"
         if notional:
             desc = f"{order_type.upper()} {side.upper()} ${notional:,.2f} {symbol}"
-        if not Confirm.ask(f"Place order: {desc}?"):
+        if confirm and not Confirm.ask(f"Place order: {desc}?"):
             return
     
     try:
@@ -454,17 +456,19 @@ def order_place(ctx, symbol, side, qty, order_type, price, trail_pct, trail_pric
 @click.argument('order_id', required=False)
 @click.option('--all', 'cancel_all', is_flag=True, help='Cancel all open orders')
 @click.option('--live', is_flag=True, help='Use live account')
+@click.option('--confirm', is_flag=True, help='Prompt before cancelling (default: non-interactive)')
 @click.pass_context
-def order_cancel(ctx, order_id, cancel_all, live):
+def order_cancel(ctx, order_id, cancel_all, live, confirm):
     """Cancel an order or all orders"""
     client = _get_client(ctx, live=live)
     if not client:
         return
     
     if cancel_all:
-        if Confirm.ask("Cancel ALL open orders?"):
-            count = client.cancel_all_orders()
-            console.print(f"[green]Cancelled {count} orders[/green]")
+        if confirm and not Confirm.ask("Cancel ALL open orders?"):
+            return
+        count = client.cancel_all_orders()
+        console.print(f"[green]Cancelled {count} orders[/green]")
     elif order_id:
         if client.cancel_order(order_id):
             console.print(f"[green]Cancelled order {order_id}[/green]")

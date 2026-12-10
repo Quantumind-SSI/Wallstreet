@@ -98,8 +98,8 @@ TZ=America/New_York
 # Daily at 7:00 AM - Generate signals
 0 7 * * 1-5 $VENV_ACTIVATE && cd $PROJECT_DIR && python cli.py strategy run --strategy all >> $LOG_DIR/daily_$(date +\%Y\%m\%d).log 2>&1
 
-# Daily at 9:35 AM - Rebalance (after market open)
-35 9 * * 1-5 $VENV_ACTIVATE && cd $PROJECT_DIR && python cli.py position rebalance >> $LOG_DIR/rebalance_$(date +\%Y\%m\%d).log 2>&1
+# Daily at 9:35 AM - Rebalance (after market open) — non-interactive (no prompt)
+35 9 * * 1-5 $VENV_ACTIVATE && cd $PROJECT_DIR && python cli.py position rebalance --no-dry-run >> $LOG_DIR/rebalance_$(date +\%Y\%m\%d).log 2>&1
 
 # Daily at 4:15 PM - End of day snapshot
 15 16 * * 1-5 $VENV_ACTIVATE && cd $PROJECT_DIR && python cli.py account status >> $LOG_DIR/eod_$(date +\%Y\%m\%d).log 2>&1

@@ -22,6 +22,7 @@ from alpaca.trading.enums import OrderSide, TimeInForce, OrderType, QueryOrderSt
 from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, CryptoBarsRequest, StockQuotesRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+from alpaca.data.enums import DataFeed
 from alpaca.common.exceptions import APIError
 
 # Configure logging

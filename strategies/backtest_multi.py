@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from backtest import fetch_bars_via_cli, BacktestResult, aggregate_results
+from backtest import fetch_bars_via_cli, BacktestResult, aggregate_results, trend_follow_strategy
 from alpaca_cli import AlpacaCLIClient
 
 logger = logging.getLogger(__name__)
@@ -179,12 +179,20 @@ def bollinger_bands_signal(bars: List[Dict[str, Any]],
     return signals
 
 
+def trend_follow_signal(bars: List[Dict[str, Any]],
+                        sma_fast: int = 50,
+                        sma_slow: int = 200) -> List[Dict[str, Any]]:
+    """Trend following: dual-SMA alignment + MACD histogram (see backtest.py)."""
+    return trend_follow_strategy(bars, sma_fast=sma_fast, sma_slow=sma_slow)
+
+
 STRATEGY_MAP = {
     "sma_momentum": sma_momentum_signal,
     "dual_ma": dual_ma_signal,
     "mean_reversion": mean_reversion_signal,
     "rsi": rsi_signal,
     "bollinger": bollinger_bands_signal,
+    "trend_follow": trend_follow_signal,
 }
 
 
@@ -204,6 +212,8 @@ def run_backtest_on_bars(
     start_invested: bool = False,
     stop_loss_pct: Optional[float] = None,
     take_profit_pct: Optional[float] = None,
+    slippage_bps: float = 0.0,
+    trade_start: Optional[str] = None,
 ) -> BacktestResult:
     """
     Run a backtest on an already-fetched list of bars (no re-fetching).
@@ -213,6 +223,11 @@ def run_backtest_on_bars(
     - SELL: close position to cash
     - Optional stop-loss and take-profit
     - Only one position at a time
+    - slippage_bps: per-side slippage in basis points, charged on the fill
+      price of every buy (pay more) and sell (receive less)
+    - trade_start: optional date (YYYY-MM-DD); bars before it are used for
+      signal warm-up only - no trades are taken - so calendar-window tests
+      keep their indicator history without leaking it into P&L
     """
     if not bars:
         result = BacktestResult(symbol, initial_capital)
@@ -222,6 +237,8 @@ def run_backtest_on_bars(
     signal_fn = STRATEGY_MAP.get(strategy_name)
     if signal_fn is None:
         raise ValueError(f"Unknown strategy: {strategy_name}")
+
+    slippage_frac = slippage_bps / 10000.0 if slippage_bps else 0.0
 
     signals = signal_fn(bars, **strategy_params)
 
@@ -236,7 +253,8 @@ def run_backtest_on_bars(
     prev_equity = initial_capital
 
     # Optionally start fully invested in the symbol
-    if start_invested and bars:
+    first_bar_active = trade_start is None or str(bars[0].get("t", ""))[:10] >= trade_start[:10]
+    if start_invested and bars and first_bar_active:
         first_price = float(bars[0]["c"])
         position_qty = initial_capital / first_price
         capital = 0.0
@@ -257,6 +275,10 @@ def run_backtest_on_bars(
         price = float(bar["c"])
         signal = signals[i]["signal"] if i < len(signals) else "HOLD"
         timestamp = bar.get("t", "")
+        # Bars before trade_start are signal-only (indicator warm-up)
+        active = trade_start is None or str(timestamp)[:10] >= trade_start[:10]
+        if not active:
+            signal = "HOLD"
 
         # Stop-loss / take-profit check
         if position_qty > 0:
@@ -266,9 +288,10 @@ def run_backtest_on_bars(
             elif take_profit_pct and pnl_pct >= take_profit_pct:
                 signal = "SELL"
 
-        if signal == "BUY" and position_qty == 0 and capital > 0:
+        if signal == "BUY" and active and position_qty == 0 and capital > 0:
             trade_value = capital * position_size_pct
-            qty = trade_value / price
+            fill_price = price * (1.0 + slippage_frac)
+            qty = trade_value / fill_price if fill_price > 0 else 0.0
             commission = commission_per_trade
             capital -= trade_value + commission
             position_qty = qty
@@ -280,8 +303,8 @@ def run_backtest_on_bars(
                 "trade_value": trade_value,
             })
 
-        elif signal == "SELL" and position_qty > 0:
-            trade_value = position_qty * price
+        elif signal == "SELL" and active and position_qty > 0:
+            trade_value = position_qty * price * (1.0 - slippage_frac)
             commission = commission_per_trade
             capital += trade_value - commission
             pnl = trade_value - (position_qty * position_entry_price) - (2 * commission_per_trade)

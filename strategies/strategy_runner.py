@@ -8,8 +8,8 @@ import os
 import sys
 import json
 import logging
-from datetime import datetime
-from typing import Dict, List, Any, Optional
+from datetime import datetime, timedelta
+from typing import Dict, List, Any, Optional, Tuple
 from dataclasses import dataclass, asdict, field
 
 # Add parent directory for imports
@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from alpaca_client import AlpacaExecutionClient, create_client, OrderSide, AccountInfo, Position
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca_cli import create_cli_client
+from backtest import macd_hist_series
 from revenue_strategies_v2 import run_all_strategies, print_summary
 from gold_volatility_strategy_v3 import run_backtest as run_gold_vol_strategy
 
@@ -221,6 +222,20 @@ class ExecutionConfig:
     
     # First run settings
     allow_full_build: bool = True          # Allow 100% turnover on first run
+
+    # Entry gate - block new long buys that lack price confirmation.
+    # The thematic strategies (revenue_strategies_v2) emit long-only weights from
+    # fundamental/news data with no price filter, so the rebalance can buy into a
+    # falling tape. The gate blocks INCREASES in failing names only (capped at
+    # min(target, current weight)): no new buys, no top-ups, trims still flow.
+    # Rule choice follows momentum_trend_review.py: over 2019-2026 (88 symbol-year
+    # cells), momentum(20, 2%) was the only rule with a positive, cost-robust net
+    # return; trend(50/200, MACD) timed significantly worse than random exposure.
+    entry_gate_enabled: bool = True         # Master switch (--no-entry-gate / ENTRY_GATE_ENABLED=false)
+    entry_gate_rule: str = 'momentum'       # 'momentum' | 'trend' | 'both'
+    entry_gate_lookback: int = 20           # momentum rule: close > SMA(lookback) * (1 + threshold)
+    entry_gate_threshold: float = 0.02      # momentum rule threshold
+    entry_gate_fail_open: bool = False      # True = allow the buy when bars are missing
     
     def __post_init__(self):
         if self.strategy_weights is None:
@@ -291,6 +306,9 @@ class StrategyExecutor:
         self.config = config
         self.client = alpaca_client
         self.execution_log: List[Dict] = []
+        # Entry-gate state (read-only bars client is separate from execution client)
+        self._gate_bars_client: Any = None
+        self._gate_cache: Dict[str, Dict[str, Any]] = {}
         
     def run_strategies(self) -> Dict[str, Any]:
         """Run all strategies and return combined signals."""
@@ -431,31 +449,240 @@ class StrategyExecutor:
             'is_first_run': is_first_run
         }
     
+    # ------------------------------------------------------------------
+    # Entry gate - price confirmation before new long exposure
+    # ------------------------------------------------------------------
+
+    def _gate_data_client(self):
+        """
+        Read-only Alpaca client for gate bars.
+
+        Separate from the execution client: the gate must evaluate REAL market
+        data even in dry-run mode, where the execution client is a mock. Returns
+        None when no credentials are reachable (gate then reports 'not applied').
+        """
+        if self._gate_bars_client is not None:
+            if self._gate_bars_client is False:
+                return None  # previously failed this run; do not retry
+            return self._gate_bars_client
+        try:
+            data_client = create_client(paper=self.config.paper_trading)
+            probe = data_client.get_bars(['SPY'], timeframe=TimeFrame.Day,
+                                         start='2024-01-01', limit=500)
+            closes = self._closes(probe.get('SPY') if isinstance(probe, dict) else probe)
+            if len(closes) < 10:
+                logger.warning("Entry gate: market data probe returned too few bars")
+                self._gate_bars_client = False
+                return None
+            self._gate_bars_client = data_client
+            return data_client
+        except Exception as e:
+            logger.warning(f"Entry gate: no market data client ({e}); gate not applied")
+            self._gate_bars_client = False  # sentinel: do not retry this run
+            return None
+
+    @staticmethod
+    def _closes(raw: Any) -> List[float]:
+        """Normalize get_bars output (SDK DataFrame or CLI list-of-dicts) to closes."""
+        if hasattr(raw, 'iterrows'):
+            df = raw.sort_index()
+            col = 'close' if 'close' in df.columns else ('c' if 'c' in df.columns else None)
+            if col is None:
+                return []
+            return [float(v) for v in df[col].tolist()]
+        if isinstance(raw, list) and raw:
+            bars = sorted(raw, key=lambda b: str(b.get('t', '')))
+            key = 'c' if 'c' in bars[0] else 'close'
+            return [float(b[key]) for b in bars if b.get(key) is not None]
+        return []
+
+    def _gate_state(self, symbol: str, closes: List[float]) -> Dict[str, Any]:
+        """Evaluate one symbol's price alignment. Fails CLOSED on insufficient data."""
+        rule = self.config.entry_gate_rule
+        lookback = self.config.entry_gate_lookback
+        threshold = self.config.entry_gate_threshold
+        state: Dict[str, Any] = {'symbol': symbol, 'rule': rule, 'pass': False,
+                                 'reason': None, 'close': closes[-1] if closes else None}
+
+        if len(closes) < lookback + 1:
+            state['reason'] = 'insufficient_data'
+            return state
+
+        # momentum rule: close above SMA(lookback) by more than threshold
+        # (window matches sma_momentum_signal: prior `lookback` closes vs last close)
+        mom_ok = None
+        if rule in ('momentum', 'both'):
+            window = closes[-(lookback + 1):-1]
+            sma = sum(window) / lookback
+            state['sma'] = sma
+            mom_ok = closes[-1] > sma * (1.0 + threshold)
+
+        # trend rule: close > SMA50 > SMA200 and MACD histogram > 0
+        trend_ok = None
+        if rule in ('trend', 'both'):
+            if len(closes) < 235:
+                state['reason'] = 'insufficient_data'
+                return state
+            sma50 = sum(closes[-50:]) / 50
+            sma200 = sum(closes[-200:]) / 200
+            hist = macd_hist_series(closes)[-1]
+            state['sma50'], state['sma200'], state['macd_hist'] = sma50, sma200, hist
+            trend_ok = (closes[-1] > sma50 > sma200
+                        and hist is not None and hist > 0)
+
+        if rule == 'momentum':
+            state['pass'] = bool(mom_ok)
+        elif rule == 'trend':
+            state['pass'] = bool(trend_ok)
+        else:  # both
+            state['pass'] = bool(mom_ok) and bool(trend_ok)
+        if not state['pass'] and state['reason'] is None:
+            state['reason'] = 'no_price_confirmation'
+        return state
+
+    def apply_entry_gate(self, target_weights: Dict[str, float]
+                         ) -> Tuple[Dict[str, float], Dict[str, Any]]:
+        """
+        Gate long entries: a failing name is capped at min(target, current weight).
+
+        Failing symbols lose their INCREASE only: an unheld name goes to 0 (no
+        buy), a held name stops at its current weight (no top-up), and any
+        strategy-driven trim (target below current) still executes - the gate
+        never freezes risk reduction and never force-sells.
+        Passing symbols and any negative (short) targets are untouched; the
+        thematic universe is long-only today, so shorts ride through ungated.
+        """
+        report: Dict[str, Any] = {
+            'enabled': self.config.entry_gate_enabled,
+            'rule': self.config.entry_gate_rule,
+            'lookback': self.config.entry_gate_lookback,
+            'threshold': self.config.entry_gate_threshold,
+            'applied': False,
+            'blocked': [], 'passed': [], 'unknown': [],
+        }
+        if not self.config.entry_gate_enabled:
+            report['reason'] = 'disabled'
+            return dict(target_weights), report
+
+        data_client = self._gate_data_client()
+        if data_client is None:
+            report['reason'] = 'no_market_data_client'
+            return dict(target_weights), report
+
+        account = self.client.get_account()
+        positions = self.client.get_positions()
+        current_weights: Dict[str, float] = {}
+        for sym, pos in positions.items():
+            current_weights[sym.upper()] = (
+                pos.market_value / account.portfolio_value
+                * (1 if pos.side == 'long' else -1))
+
+        # bars needed: lookback+2 for momentum, 235 for trend (200 SMA + MACD warm-up)
+        bars_needed = (self.config.entry_gate_lookback + 2
+                       if self.config.entry_gate_rule == 'momentum' else 240)
+        # Alpaca returns only the last bar without an explicit window; ask for
+        # ~1.6 calendar days per trading day plus slack for holidays
+        bars_start = (datetime.now() - timedelta(days=int(bars_needed * 1.6) + 10)).strftime('%Y-%m-%d')
+        candidates = [s.upper() for s, w in target_weights.items() if w > 0]
+        if not candidates:
+            report['reason'] = 'no_long_targets'
+            return dict(target_weights), report
+
+        gated = dict(target_weights)
+        for symbol in candidates:
+            if symbol in self._gate_cache:
+                state = self._gate_cache[symbol]
+            else:
+                try:
+                    raw = data_client.get_bars([symbol], timeframe=TimeFrame.Day,
+                                               start=bars_start, limit=bars_needed)
+                    closes = self._closes(raw.get(symbol.upper()) if isinstance(raw, dict) else raw)
+                    state = self._gate_state(symbol, closes)
+                except Exception as e:
+                    logger.warning(f"Entry gate: bars failed for {symbol}: {e}")
+                    state = {'symbol': symbol, 'rule': self.config.entry_gate_rule,
+                             'pass': None, 'reason': 'bars_fetch_failed'}
+                self._gate_cache[symbol] = state
+
+            current_w = current_weights.get(symbol, 0.0)
+            if state['pass'] is None:  # data problem - policy decides
+                report['unknown'].append({'symbol': symbol, 'reason': state.get('reason'),
+                                          'target': target_weights[symbol]})
+                if self.config.entry_gate_fail_open:
+                    continue
+                capped = min(target_weights[symbol], current_w)
+                gated[symbol] = capped
+                report['blocked'].append({'symbol': symbol, 'reason': state.get('reason'),
+                                          'target': target_weights[symbol],
+                                          'capped_to': capped})
+                continue
+
+            if state['pass']:
+                report['passed'].append({'symbol': symbol,
+                                         'target': target_weights[symbol]})
+                continue
+
+            # Block INCREASES only: capped weight = min(target, current).
+            # An unheld failing name goes to 0 (no buy); a held one stops at its
+            # current weight (no top-up); strategy-driven trims still flow
+            # through, so the gate never freezes the strategy's risk reduction.
+            capped = min(target_weights[symbol], current_w)
+            gated[symbol] = capped
+            report['blocked'].append({'symbol': symbol,
+                                      'reason': state.get('reason'),
+                                      'target': target_weights[symbol],
+                                      'capped_to': capped,
+                                      'close': state.get('close'),
+                                      'sma': state.get('sma'),
+                                      'sma50': state.get('sma50'),
+                                      'sma200': state.get('sma200'),
+                                      'macd_hist': state.get('macd_hist')})
+
+        report['applied'] = True
+        report['n_targets'] = len(target_weights)
+        report['n_long_targets'] = len(candidates)
+        if report['blocked']:
+            logger.info(f"Entry gate ({report['rule']}): blocked {len(report['blocked'])} "
+                        f"of {len(candidates)} long targets")
+        return gated, report
+
     def execute_rebalance(self, target_weights: Dict[str, float], dry_run: bool = None) -> Dict[str, Any]:
-        """Execute portfolio rebalance to target weights."""
+        """Execute portfolio rebalance to target weights.
+
+        The entry gate is applied here - the single choke point every execution
+        path flows through (cli.py `position rebalance` and this module's main).
+        Gating before validation keeps the reported turnover/exposure honest.
+        """
         if dry_run is None:
             dry_run = self.config.dry_run
-        
+
+        # Entry gate: cap unconfirmed long targets at current weight
+        gated_weights, gate_report = self.apply_entry_gate(target_weights)
+        if gate_report.get('blocked'):
+            logger.info(f"Entry gate capped {len(gate_report['blocked'])} names "
+                        f"at current weight (no new buys)")
+
         logger.info(f"Executing rebalance (dry_run={dry_run})")
-        logger.info(f"Target positions: {len(target_weights)}")
-        
+        logger.info(f"Target positions: {len(gated_weights)}")
+
         # Validate
-        validation = self.validate_portfolio(target_weights)
+        validation = self.validate_portfolio(gated_weights)
         if not validation['valid']:
             logger.warning(f"Validation violations: {validation['violations']}")
             # Continue anyway but log violations
-        
+
         # Execute via Alpaca
         result = self.client.rebalance_to_target(
-            target_weights,
+            gated_weights,
             max_turnover=self.config.max_turnover_per_rebalance,
             dry_run=dry_run
         )
-        
+
         # Log execution
         exec_record = {
             'timestamp': datetime.now().isoformat(),
             'dry_run': dry_run,
+            'entry_gate': gate_report,
             'validation': validation,
             'result': result
         }
@@ -546,6 +773,12 @@ def create_default_config() -> ExecutionConfig:
         use_limit_orders=os.getenv("USE_LIMIT_ORDERS", "false").lower() == "true",
         min_trade_value=float(os.getenv("MIN_TRADE_VALUE", "50")),
         allow_full_build=os.getenv("ALLOW_FULL_BUILD", "true").lower() == "true",
+        # Entry gate (see ExecutionConfig)
+        entry_gate_enabled=os.getenv("ENTRY_GATE_ENABLED", "true").lower() == "true",
+        entry_gate_rule=os.getenv("ENTRY_GATE_RULE", "momentum").lower(),
+        entry_gate_lookback=int(os.getenv("ENTRY_GATE_LOOKBACK", "20")),
+        entry_gate_threshold=float(os.getenv("ENTRY_GATE_THRESHOLD", "0.02")),
+        entry_gate_fail_open=os.getenv("ENTRY_GATE_FAIL_OPEN", "false").lower() == "true",
     )
 
 
@@ -553,9 +786,30 @@ def main():
     """Main entry point."""
     # Ensure logs directory
     os.makedirs("logs", exist_ok=True)
-    
+
+    # CLI overrides (cron invokes this with no arguments)
+    import argparse
+    parser = argparse.ArgumentParser(description='Run revenue strategies and rebalance')
+    parser.add_argument('--no-entry-gate', action='store_true',
+                        help='Disable the entry gate: buy thematic targets regardless of price trend')
+    parser.add_argument('--gate-rule', choices=['momentum', 'trend', 'both'], default=None,
+                        help='Entry gate rule (default: momentum)')
+    parser.add_argument('--gate-lookback', type=int, default=None,
+                        help='Momentum gate lookback (default 20)')
+    parser.add_argument('--gate-threshold', type=float, default=None,
+                        help='Momentum gate threshold (default 0.02)')
+    args = parser.parse_args()
+
     # Load config
     config = create_default_config()
+    if args.no_entry_gate:
+        config.entry_gate_enabled = False
+    if args.gate_rule is not None:
+        config.entry_gate_rule = args.gate_rule
+    if args.gate_lookback is not None:
+        config.entry_gate_lookback = args.gate_lookback
+    if args.gate_threshold is not None:
+        config.entry_gate_threshold = args.gate_threshold
     
     # Create Alpaca client (skip if dry_run and no credentials)
     client = None
@@ -588,9 +842,21 @@ def main():
     # Build combined portfolio
     target_weights = executor.build_combined_portfolio(results)
     logger.info(f"Combined portfolio: {len(target_weights)} positions")
-    
+
+    # Entry gate (re-applied idempotently inside execute_rebalance)
+    target_weights, gate_report = executor.apply_entry_gate(target_weights)
+    if gate_report.get('applied'):
+        print(f"\n🚦 ENTRY GATE ({gate_report['rule']}): blocked "
+              f"{len(gate_report['blocked'])} of {gate_report['n_long_targets']} long targets")
+        for b in gate_report['blocked'][:10]:
+            print(f"  {b['symbol']:8s} | {b.get('reason', '')}")
+    elif gate_report.get('enabled'):
+        print(f"\n🚦 ENTRY GATE not applied: {gate_report.get('reason')}")
+    else:
+        print("\n🚦 ENTRY GATE disabled (--no-entry-gate)")
+
     # Print top positions
-    print("\n📊 TARGET PORTFOLIO (Top 15):")
+    print("\n📊 TARGET PORTFOLIO (Top 15, post-gate):")
     for sym, wt in sorted(target_weights.items(), key=lambda x: abs(x[1]), reverse=True)[:15]:
         print(f"  {sym:8s} | {'LONG' if wt>0 else 'SHORT':5s} | {abs(wt)*100:6.2f}%")
     

@@ -101,6 +101,98 @@ def fetch_bars_via_cli(client: AlpacaCLIClient, symbol: str,
     return bars
 
 
+def _ema_series(values: List[float], span: int) -> List[Optional[float]]:
+    """
+    EMA series aligned to input indices; None until `span` values are available.
+    Seeded with the SMA of the first `span` values (standard convention).
+    """
+    out: List[Optional[float]] = [None] * len(values)
+    if len(values) < span or span <= 0:
+        return out
+    alpha = 2.0 / (span + 1.0)
+    ema = sum(values[:span]) / span
+    out[span - 1] = ema
+    for i in range(span, len(values)):
+        ema = alpha * values[i] + (1.0 - alpha) * ema
+        out[i] = ema
+    return out
+
+
+def macd_hist_series(closes: List[float],
+                     fast: int = 12, slow: int = 26,
+                     signal_span: int = 9) -> List[Optional[float]]:
+    """
+    MACD histogram series aligned to input indices (None during warm-up).
+    hist = EMA(fast) - EMA(slow) - EMA(signal_span) of the MACD line.
+    """
+    ema_fast = _ema_series(closes, fast)
+    ema_slow = _ema_series(closes, slow)
+    macd: List[Optional[float]] = [None] * len(closes)
+    for i in range(len(closes)):
+        if ema_fast[i] is not None and ema_slow[i] is not None:
+            macd[i] = ema_fast[i] - ema_slow[i]
+
+    hist: List[Optional[float]] = [None] * len(closes)
+    start = slow - 1
+    if start < 0 or len(closes) <= start:
+        return hist
+    macd_values = [m for m in macd[start:] if m is not None]
+    signal_values = _ema_series(macd_values, signal_span)
+    for j, sig in enumerate(signal_values):
+        idx = start + j
+        if sig is not None and macd[idx] is not None:
+            hist[idx] = macd[idx] - sig
+    return hist
+
+
+def trend_follow_strategy(bars: List[Dict[str, Any]],
+                          sma_fast: int = 50,
+                          sma_slow: int = 200) -> List[Dict[str, Any]]:
+    """
+    Trend-following strategy on historical bars (mirrors
+    strategy_technical_trend_follow in technical_strategies.py).
+
+    Long:  close > SMA(fast) > SMA(slow) AND MACD histogram > 0 and rising
+    Short: close < SMA(fast) < SMA(slow) AND MACD histogram < 0 and falling
+    HOLD:  otherwise (no aligned trend -> no new position)
+
+    Returns list of signal dicts aligned with bars (same length).
+    """
+    closes = [float(b["c"]) for b in bars if b.get("c") is not None]
+    warmup = max(sma_slow, 26 + 9)
+    hist = macd_hist_series(closes)
+
+    signals = []
+    for i in range(len(bars)):
+        if i < warmup or len(closes) <= i:
+            signals.append({"signal": "HOLD", "price": None})
+            continue
+
+        price = closes[i]
+        sma_f = sum(closes[i - sma_fast:i]) / sma_fast
+        sma_s = sum(closes[i - sma_slow:i]) / sma_slow
+        h = hist[i]
+        h_prev = hist[i - 1] if i > 0 else None
+
+        signal = "HOLD"
+        if h is not None and h_prev is not None:
+            if price > sma_f > sma_s and h > 0 and h_prev < h:
+                signal = "BUY"
+            elif price < sma_f < sma_s and h < 0 and h_prev > h:
+                signal = "SELL"
+
+        signals.append({
+            "signal": signal,
+            "price": price,
+            "sma_fast": sma_f,
+            "sma_slow": sma_s,
+            "macd_hist": h,
+            "timestamp": bars[i].get("t"),
+        })
+
+    return signals
+
+
 def simple_momentum_strategy(bars: List[Dict[str, Any]],
                              lookback: int = 20,
                              threshold_pct: float = 0.02) -> List[Dict[str, Any]]:
@@ -142,6 +234,12 @@ def simple_momentum_strategy(bars: List[Dict[str, Any]],
     return signals
 
 
+STRATEGY_SIGNAL_FUNCS: Dict[str, Any] = {
+    "momentum": simple_momentum_strategy,
+    "trend": trend_follow_strategy,
+}
+
+
 def run_backtest(client: AlpacaCLIClient, symbol: str,
                  start: str, end: str,
                  initial_capital: float = 100000.0,
@@ -150,7 +248,10 @@ def run_backtest(client: AlpacaCLIClient, symbol: str,
                  lookback: int = 20,
                  threshold_pct: float = 0.02,
                  commission_per_trade: float = 0.0,
-                 start_invested: bool = False) -> BacktestResult:
+                 start_invested: bool = False,
+                 strategy: str = "momentum",
+                 bars: Optional[List[Dict[str, Any]]] = None,
+                 trade_start: Optional[str] = None) -> BacktestResult:
     """
     Run a backtest for a single symbol using Alpaca historical bars.
 
@@ -159,15 +260,34 @@ def run_backtest(client: AlpacaCLIClient, symbol: str,
     - On SELL signal: close position to cash
     - Only one position at a time
     - Commissions deducted per trade
+
+    Args:
+        strategy: Signal function to use - "momentum" (SMA) or "trend"
+            (dual-SMA + MACD alignment).
+        bars: Optional pre-fetched bars; when provided the fetch is skipped
+            (lets callers warm up indicators before the traded window).
+        trade_start: Optional date (YYYY-MM-DD). Bars before this date are used
+            for signal computation only - no trades are taken - which keeps
+            out-of-sample runs honest without losing indicator warm-up.
     """
-    bars = fetch_bars_via_cli(client, symbol, start, end, timeframe=timeframe, limit=1000)
+    strategy_key = (strategy or "momentum").lower()
+    if strategy_key not in STRATEGY_SIGNAL_FUNCS:
+        raise ValueError(
+            f"Unknown strategy '{strategy}'. Choose from: {sorted(STRATEGY_SIGNAL_FUNCS)}"
+        )
+
+    if bars is None:
+        bars = fetch_bars_via_cli(client, symbol, start, end, timeframe=timeframe, limit=1000)
 
     if not bars:
         result = BacktestResult(symbol, initial_capital)
         logger.warning(f"No bars returned for {symbol} from {start} to {end}")
         return result
 
-    signals = simple_momentum_strategy(bars, lookback=lookback, threshold_pct=threshold_pct)
+    if strategy_key == "trend":
+        signals = trend_follow_strategy(bars)
+    else:
+        signals = simple_momentum_strategy(bars, lookback=lookback, threshold_pct=threshold_pct)
 
     capital = initial_capital
     position_qty = 0.0
@@ -180,7 +300,8 @@ def run_backtest(client: AlpacaCLIClient, symbol: str,
     prev_equity = initial_capital
 
     # Optionally start fully invested in the symbol
-    if start_invested and bars:
+    first_bar_active = trade_start is None or str(bars[0].get("t", ""))[:10] >= trade_start[:10]
+    if start_invested and bars and first_bar_active:
         first_price = float(bars[0]["c"])
         position_qty = initial_capital / first_price
         capital = 0.0
@@ -202,9 +323,11 @@ def run_backtest(client: AlpacaCLIClient, symbol: str,
         price = float(bar["c"])
         signal = signals[i]["signal"] if i < len(signals) else "HOLD"
         timestamp = bar.get("t", "")
+        # Bars before trade_start are signal-only (indicator warm-up)
+        active = trade_start is None or str(timestamp)[:10] >= trade_start[:10]
 
         # Execute signals
-        if signal == "BUY" and position_qty == 0 and capital > 0:
+        if signal == "BUY" and active and position_qty == 0 and capital > 0:
             # Enter long position
             trade_value = capital * position_size_pct
             qty = trade_value / price
@@ -224,7 +347,7 @@ def run_backtest(client: AlpacaCLIClient, symbol: str,
                 "trade_value": trade_value,
             })
 
-        elif signal == "SELL" and position_qty > 0:
+        elif signal == "SELL" and active and position_qty > 0:
             # Exit long position
             trade_value = position_qty * price
             commission = commission_per_trade

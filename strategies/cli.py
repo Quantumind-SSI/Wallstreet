@@ -301,12 +301,26 @@ def position_close(ctx, symbol, close_all, live, dry_run, confirm):
 @click.option('--dry-run/--no-dry-run', default=None, help='Dry run (default: DRY_RUN env, safe=true)')
 @click.option('--strategy', multiple=True, help='Run specific strategies only')
 @click.option('--confirm', is_flag=True, help='Prompt before executing (default: non-interactive)')
+@click.option('--entry-gate/--no-entry-gate', default=None,
+              help='Block long buys lacking price confirmation (default: ENTRY_GATE_ENABLED env, on)')
+@click.option('--gate-rule', type=click.Choice(['momentum', 'trend', 'both']), default=None,
+              help='Entry gate rule (default: ENTRY_GATE_RULE env, momentum)')
+@click.option('--gate-lookback', type=int, default=None, help='Momentum gate lookback (default 20)')
+@click.option('--gate-threshold', type=float, default=None, help='Momentum gate threshold (default 0.02)')
 @click.pass_context
-def position_rebalance(ctx, live, dry_run, strategy, confirm):
+def position_rebalance(ctx, live, dry_run, strategy, confirm, entry_gate, gate_rule, gate_lookback, gate_threshold):
     """Rebalance portfolio to strategy targets"""
     config = create_default_config()
     if dry_run is not None:
         config.dry_run = dry_run
+    if entry_gate is not None:
+        config.entry_gate_enabled = entry_gate
+    if gate_rule is not None:
+        config.entry_gate_rule = gate_rule
+    if gate_lookback is not None:
+        config.entry_gate_lookback = gate_lookback
+    if gate_threshold is not None:
+        config.entry_gate_threshold = gate_threshold
     # Non-interactive by default (safe for cron); --confirm restores interactive mode
     config.non_interactive = not confirm
     config.auto_execute = config.non_interactive
@@ -343,6 +357,17 @@ def position_rebalance(ctx, live, dry_run, strategy, confirm):
         progress.update(task, completed=True)
 
     _print_execution_result(result, config.dry_run)
+
+    # Entry gate summary (applied inside execute_rebalance)
+    gate = executor.execution_log[-1].get('entry_gate', {}) if executor.execution_log else {}
+    if gate.get('applied'):
+        console.print(f"[bold]Entry gate ({gate['rule']}):[/bold] blocked "
+                      f"{len(gate.get('blocked', []))} of {gate.get('n_long_targets', 0)} long targets")
+        for b in gate.get('blocked', [])[:10]:
+            console.print(f"  [dim]{b['symbol']:<8s} {b.get('reason', '')}[/dim]")
+    elif gate.get('enabled') and gate.get('reason'):
+        console.print(f"[yellow]Entry gate not applied: {gate['reason']}[/yellow]")
+
     executor.save_execution_log()
 
 
@@ -906,8 +931,11 @@ def backtest():
 @click.option('--threshold', type=float, default=0.02, help='Signal threshold (decimal)')
 @click.option('--timeframe', type=click.Choice(['1m', '5m', '15m', '1h', '1d']), default='1d', help='Bar timeframe')
 @click.option('--invested/--cash', default=False, help='Start fully invested vs cash')
+@click.option('--strategy', 'strategy_name', type=click.Choice(['momentum', 'trend']),
+              default='momentum',
+              help='Signal strategy: momentum (SMA) or trend (dual-SMA + MACD alignment)')
 @click.pass_context
-def backtest_run(ctx, symbols, start, end, capital, lookback, threshold, timeframe, invested):
+def backtest_run(ctx, symbols, start, end, capital, lookback, threshold, timeframe, invested, strategy_name):
     """Run backtest on one or more symbols using Alpaca historical bars."""
     client = _get_client(ctx, live=False)
     if not client:
@@ -926,6 +954,7 @@ def backtest_run(ctx, symbols, start, end, capital, lookback, threshold, timefra
                     threshold_pct=threshold,
                     timeframe=timeframe,
                     start_invested=invested,
+                    strategy=strategy_name,
                 )
                 results[sym.upper()] = r
             progress.update(task, completed=True)

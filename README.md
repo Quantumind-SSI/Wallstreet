@@ -5,7 +5,7 @@
 
 ---
 
-[![GitHub](https://img.shields.io/badge/GitHub-QuantumindSSI%2FWallstreet-blue?logo=github)](https://github.com/QuantumindSSI/Wallstreet)
+[![GitHub](https://img.shields.io/badge/GitHub-Quantumind-SSI%2FWallstreet-blue?logo=github)](https://github.com/Quantumind-SSI/Wallstreet)
 [![Python](https://img.shields.io/badge/Python-3.11-blue?logo=python)](https://www.python.org/)
 [![Alpaca CLI](https://img.shields.io/badge/Alpaca-CLI-orange)](https://github.com/alpacahq/cli)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -94,7 +94,8 @@ python strategies/cli.py test
 ```bash
 python strategies/cli.py backtest run XLE QLD SPY \
   --start 2025-12-01 --end 2026-07-31 \
-  --capital 100000 --timeframe 1d
+  --capital 100000 --timeframe 1d \
+  --strategy momentum    # or: trend (dual-SMA + MACD alignment)
 ```
 
 ### 3. Run Nine-Pass Validation
@@ -102,7 +103,42 @@ python strategies/cli.py backtest run XLE QLD SPY \
 python strategies/nine_pass_validation.py
 ```
 
-### 4. Walk-Forward Analysis
+### 4. Live Monitoring (alert daemon)
+
+```bash
+cd strategies
+python monitor_alerts.py            # headless daemon, polls every 15s
+python monitor_alerts.py --once     # evaluate all rules once, print summary, exit
+```
+
+Alerts only — no dashboard, no web dependency. Pushes to **Telegram** (`TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`) and/or **Slack** (`SLACK_WEBHOOK_URL`); with no channel configured it runs as a heartbeat log.
+
+Alert rules:
+- **Fills** — any new fill since the previous poll, with symbol/side/qty/price
+- **Daily loss** — equity vs the day's start (`MONITOR_DAILY_LOSS_PCT`, default 3%)
+- **Margin** — equity / maintenance margin below `MONITOR_MARGIN_ALERT_LEVEL` (default 150%)
+- **Position** — any single name down more than `MONITOR_POSITION_LOSS_PCT` (default 15%), once per symbol per day
+- **Gate** — every new rebalance log: blocked/passed targets + orders placed (dry-run vs live)
+- **Blocked account** — Alpaca trading/account flags
+- **Stale** — the Alpaca poll itself failing
+- **Digest** — one daily summary after `MONITOR_DIGEST_HOUR` (machine local time, default 16:00)
+
+Day start equity, digest marker, gate-log cursor and per-symbol alert state persist in `logs/monitor_alerts_state.json`, so restarts don't re-fire or lose baselines.
+
+**Run as an always-on service** (launchd, installed on this machine as `com.revenue.alpaca-alerts`; replaced the earlier web-dashboard service, which is currently unloaded):
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.revenue.alpaca-alerts.plist  # start
+launchctl kickstart -k gui/$(id -u)/com.revenue.alpaca-alerts                            # restart
+launchctl bootout    gui/$(id -u) com.revenue.alpaca-alerts                              # stop
+launchctl list | grep revenue                                                             # status
+```
+
+Logs: `logs/monitor_alerts_YYYYMMDD.log` (service stdout/stderr in `logs/monitor_alerts_std*.log`).
+
+**Optional web dashboard** (`strategies/web_monitor.py`, currently unloaded) if you ever want the visual version — FastAPI dashboard + JSON API on `http://127.0.0.1:8000`, separate launchd label `com.revenue.alpaca-monitor`.
+
+### 5. Walk-Forward Analysis
 ```bash
 python strategies/cli.py backtest walk-forward XLE \
   --start 2025-12-01 --end 2026-07-31 \
@@ -141,9 +177,13 @@ strategies/
 ├── backtest_multi.py      # Multi-strategy sweep + portfolio aggregation
 ├── sampling.py            # Walk-forward, purged k-fold, block bootstrap, Monte Carlo, parameter stability
 ├── nine_pass_validation.py # Nine-pass iterative validation harness
+├── momentum_trend_review.py # Momentum vs trend review: 8 calendar-year blocks,
+│                            # slippage costs, exposure-matched + randomized
+│                            # baselines, bootstrap CIs
 ├── alpaca_cli.py          # Official Alpaca CLI wrapper
 ├── alpaca_client.py       # Alpaca Python SDK execution client
-├── strategy_runner.py     # Strategy execution runner
+├── strategy_runner.py     # Strategy execution runner (with entry gate)
+├── web_monitor.py         # Live monitoring web service (dashboard + JSON API + alerts)
 ├── revenue_strategies.py  # Core strategy logic
 ├── revenue_strategies_v2.py
 ├── technical_strategies.py
@@ -189,7 +229,7 @@ SPY, QLD, TLT, GLD, QQQ, IWM, EEM, EFA, XLU, XLE, XLF
 
 ```bash
 # Clone
-git clone https://github.com/QuantumindSSI/Wallstreet.git
+git clone https://github.com/Quantumind-SSI/Wallstreet.git
 cd Wallstreet
 
 # Install dependencies

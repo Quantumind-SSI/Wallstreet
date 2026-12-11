@@ -889,14 +889,14 @@ footer{margin-top:40px;color:var(--dim);font-size:12px;text-align:center}
 """
 
 
-def page_shell(title: str, body: str) -> str:
+def page_shell(title: str, body: str, home_href: str = 'index.html') -> str:
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{e(title)}</title>
 <style>{STYLE}</style></head>
 <body><div class="wrap">
-<header class="site"><h1><a href="index.html" style="color:inherit">{e(BLOG_TITLE)}</a></h1>
+<header class="site"><h1><a href="{e(home_href)}" style="color:inherit">{e(BLOG_TITLE)}</a></h1>
 <div class="meta">Systematic finance journal — every figure sourced from live data</div></header>
 {body}
 <footer>Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} local time · data: Alpaca market + account APIs</footer>
@@ -927,7 +927,7 @@ def post_to_html(post: Dict[str, Any]) -> str:
         parts.append(f'<h2>{e(heading)}</h2>{body_html}')
     parts.append(DISCLAIMER)
     parts.append('</article>')
-    return page_shell(post['title'], ''.join(parts))
+    return page_shell(post['title'], ''.join(parts), home_href='../index.html')
 
 
 def render_index(posts: List[Dict[str, Any]]) -> str:

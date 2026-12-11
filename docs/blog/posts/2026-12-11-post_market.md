@@ -31,4 +31,4 @@ summary: Closing P&L, winners/losers, exposure, fills and the entry-gate outcome
 
 <!-- rendered table/section — see the HTML twin -->
 
-Educational/research content only — not investment advice. All figures are factual snapshots of the author's paper-trading system and public market data.
+Educational/research content only — not investment advice. All figures are factual snapshots of a live systematic trading system and public market data.

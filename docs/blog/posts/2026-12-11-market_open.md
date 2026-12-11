@@ -23,4 +23,4 @@ summary: Opening gaps, entry-gate alignment of the largest holdings, last rebala
 
 <!-- rendered table/section — see the HTML twin -->
 
-Educational/research content only — not investment advice. All figures are factual snapshots of the author's paper-trading system and public market data.
+Educational/research content only — not investment advice. All figures are factual snapshots of a live systematic trading system and public market data.

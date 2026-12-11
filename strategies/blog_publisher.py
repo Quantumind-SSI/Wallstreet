@@ -414,8 +414,8 @@ def kpi_grid(items: List[Tuple[str, str]]) -> str:
 
 
 DISCLAIMER = ('<p class="disclaimer">Educational/research content only — not '
-              'investment advice. All figures are factual snapshots of the '
-              'author\'s paper-trading system and public market data.</p>')
+              'investment advice. All figures are factual snapshots of a live '
+              'systematic trading system and public market data.</p>')
 
 
 # ---------------------------------------------------------------------------

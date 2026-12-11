@@ -1,0 +1,57 @@
+[
+  {
+    "slug": "2026-12-11-weekly_review",
+    "date": "2026-12-11",
+    "slot": "weekly_review",
+    "title": "Weekly Strategy Review \u2014 Dec 11, 2026",
+    "summary": "Seven-day performance, universe weekly moves, and the momentum-vs-trend evaluation.",
+    "tags": [
+      "weekly",
+      "strategy-review"
+    ]
+  },
+  {
+    "slug": "2026-12-11-pre_market",
+    "date": "2026-12-11",
+    "slot": "pre_market",
+    "title": "Pre-Market Brief \u2014 Fri Dec 11, 2026",
+    "summary": "Universe recap, pre-market gaps, book snapshot, and the day's plan.",
+    "tags": [
+      "pre-market",
+      "market-data"
+    ]
+  },
+  {
+    "slug": "2026-12-11-post_market",
+    "date": "2026-12-11",
+    "slot": "post_market",
+    "title": "End of Day Report \u2014 Fri Dec 11, 2026",
+    "summary": "Closing P&L, winners/losers, exposure, fills and the entry-gate outcome.",
+    "tags": [
+      "eod",
+      "analytics"
+    ]
+  },
+  {
+    "slug": "2026-12-11-midday",
+    "date": "2026-12-11",
+    "slot": "midday",
+    "title": "Midday Check \u2014 Fri Dec 11, 2026",
+    "summary": "Intraday movers, portfolio day progress, and the system alert digest.",
+    "tags": [
+      "midday",
+      "alerts"
+    ]
+  },
+  {
+    "slug": "2026-12-11-market_open",
+    "date": "2026-12-11",
+    "slot": "market_open",
+    "title": "Market Open \u2014 Fri Dec 11, 2026",
+    "summary": "Opening gaps, entry-gate alignment of the largest holdings, last rebalance outcome.",
+    "tags": [
+      "market-open",
+      "entry-gate"
+    ]
+  }
+]

@@ -7,8 +7,9 @@ Paper trading by default, switch to live with ALPACA_LIVE=true
 import os
 import asyncio
 import logging
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 import json
@@ -514,35 +515,134 @@ class AlpacaExecutionClient:
             return round(target_value / current_price, 4)
         return 0
     
+    # ---------------------------------------------------------------------------
+    # Execution reliability - prevents "floating orders" (orders accepted by the
+    # submit endpoint but never processed, which happened on 2026-12-11 when a
+    # 140-order rebalance ran into an Alpaca API outage: every order sat
+    # pending/submitted with zero fills for 2.5+ hours and nothing noticed).
+    #
+    # Defence in depth, applied at the single execution choke point:
+    #   1. pre-flight   - probe account + orders endpoints; ABORT before any
+    #                    order is placed if the API is not answering
+    #   2. pre-clean    - cancel stale, unfilled orders left by earlier runs
+    #   3. batched submit - chunked submission (sells first, so buys have the
+    #                    sale proceeds), with a pause between chunks, instead
+    #                    of firing 140 orders at the broker in one burst
+    #   4. post-flight  - after submitting, wait, then verify fills; cancel
+    #                    anything still unfilled so nothing is left floating
+    # A stuck-order watchdog in monitor_alerts.py re-checks independent of runs.
+    # ---------------------------------------------------------------------------
+
+    def _preflight_api_ok(self, retries: int = 3, delay_s: float = 3.0) -> Tuple[bool, Optional[str]]:
+        """Cheap authenticated probe of the endpoints a rebalance depends on."""
+        last_err: Optional[str] = None
+        for attempt in range(1, max(1, retries) + 1):
+            try:
+                self.get_account()
+                self.get_open_orders()
+                return True, None
+            except Exception as e:
+                last_err = str(e)
+                logger.warning(f"Pre-flight API check failed "
+                               f"(attempt {attempt}/{retries}): {e}")
+                if attempt < retries:
+                    time.sleep(delay_s)
+        return False, last_err
+
+    def _cancel_stale_orders(self, stale_minutes: float = 10.0
+                              ) -> List[Dict[str, Any]]:
+        """
+        Cancel open orders that have had zero fills for longer than
+        stale_minutes. Partially-filled orders are left alone.
+        """
+        cancelled: List[Dict[str, Any]] = []
+        try:
+            open_orders = self.get_open_orders()
+        except Exception as e:
+            logger.warning(f"Stale-order check: could not fetch open orders: {e}")
+            return cancelled
+        now = datetime.now(timezone.utc)
+        for o in open_orders:
+            submitted = getattr(o, 'submitted_at', None)
+            filled = float(getattr(o, 'filled_qty', 0) or 0)
+            if filled > 0 or submitted is None:
+                continue
+            try:
+                age_minutes = (now - submitted).total_seconds() / 60.0
+            except TypeError:
+                continue
+            if age_minutes < stale_minutes:
+                continue
+            try:
+                self.cancel_order(o.id)
+                cancelled.append({'symbol': o.symbol, 'order_id': str(o.id),
+                                  'age_minutes': round(age_minutes, 1)})
+                logger.info(f"Cancelled stale unfilled order: {o.symbol} "
+                            f"({age_minutes:.0f}m old)")
+            except Exception as e:
+                logger.warning(f"Could not cancel stale order {o.id}: {e}")
+        return cancelled
+
     def rebalance_to_target(
         self,
         target_weights: Dict[str, float],
         max_turnover: float = 0.2,
-        dry_run: bool = False
+        dry_run: bool = False,
+        batch_size: Optional[int] = None,
+        batch_pause_s: Optional[float] = None,
+        verify_seconds: Optional[float] = None,
+        stale_cancel_minutes: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Rebalance portfolio to target weights.
         target_weights: {'SPY': 0.10, 'TLT': 0.08, 'XLE': -0.05, ...}
         Negative weights = short positions.
         max_turnover: max portfolio turnover per rebalance (0.2 = 20%)
+        dry_run: build the plan and return it - never submit anything.
+
+        Live execution is failure-safe (see the reliability note above):
+        aborts on an unhealthy API, cancels stale orders first, submits in
+        batches (sells before buys), then verifies fills and cancels
+        anything left unfilled. Env overrides: REBALANCE_BATCH_SIZE (15),
+        REBALANCE_BATCH_PAUSE_S (1.5), REBALANCE_VERIFY_SECONDS (90),
+        REBALANCE_STALE_CANCEL_MINUTES (10),
+        REBALANCE_PREFLIGHT_RETRIES (3), REBALANCE_PREFLIGHT_DELAY_S (3).
         """
         account = self.get_account()
         current_positions = self.get_positions()
-        
+
         # Current weights
         current_weights = {}
         for sym, pos in current_positions.items():
             current_weights[sym] = pos.market_value / account.portfolio_value * (1 if pos.side == 'long' else -1)
-        
+
+        # Execution-reliability settings
+        batch_size = int(batch_size if batch_size is not None
+                         else os.getenv('REBALANCE_BATCH_SIZE', '15'))
+        batch_pause_s = float(batch_pause_s if batch_pause_s is not None
+                              else os.getenv('REBALANCE_BATCH_PAUSE_S', '1.5'))
+        verify_seconds = float(verify_seconds if verify_seconds is not None
+                               else os.getenv('REBALANCE_VERIFY_SECONDS', '90'))
+        stale_minutes = float(stale_cancel_minutes if stale_cancel_minutes is not None
+                              else os.getenv('REBALANCE_STALE_CANCEL_MINUTES', '10'))
+        preflight_retries = int(os.getenv('REBALANCE_PREFLIGHT_RETRIES', '3'))
+        preflight_delay = float(os.getenv('REBALANCE_PREFLIGHT_DELAY_S', '3'))
+
         # Calculate target values
-        results = {'orders': [], 'skipped': [], 'turnover': 0}
+        results: Dict[str, Any] = {
+            'orders': [], 'skipped': [], 'turnover': 0,
+            'cancelled_stale': [], 'cancelled_unfilled': [],
+            'still_open_after_verify': 0, 'aborted': None,
+            'batch_size': batch_size,
+        }
         total_turnover = 0
-        
+        plan: List[Dict[str, Any]] = []  # live submission queue
+
         for symbol, target_weight in target_weights.items():
             symbol = symbol.upper()
             current_weight = current_weights.get(symbol, 0)
             weight_diff = target_weight - current_weight
-            
+
             # Check turnover limit
             turnover = abs(weight_diff)
             if total_turnover + turnover > max_turnover:
@@ -553,14 +653,14 @@ class AlpacaExecutionClient:
                     'current_weight': current_weight
                 })
                 continue
-            
+
             target_value = account.portfolio_value * target_weight
             current_value = account.portfolio_value * current_weight
             trade_value = target_value - current_value
-            
+
             if abs(trade_value) < 10:  # Skip tiny trades (<$10)
                 continue
-            
+
             # Get current price for qty calculation
             quotes = self.get_latest_quote([symbol])
             if symbol not in quotes:
@@ -569,16 +669,13 @@ class AlpacaExecutionClient:
                     'reason': 'No quote available'
                 })
                 continue
-            
+
             mid_price = (quotes[symbol]['bid'] + quotes[symbol]['ask']) / 2
             qty = abs(trade_value) / mid_price
-            
+
             # Determine side
-            if trade_value > 0:
-                side = OrderSide.BUY
-            else:
-                side = OrderSide.SELL
-            
+            side = OrderSide.BUY if trade_value > 0 else OrderSide.SELL
+
             if dry_run:
                 results['orders'].append({
                     'symbol': symbol,
@@ -590,23 +687,94 @@ class AlpacaExecutionClient:
                     'current_weight': current_weight
                 })
             else:
-                try:
-                    order = self.place_market_order(symbol, round(qty, 4), side)
-                    results['orders'].append({
-                        'symbol': symbol,
-                        'side': side.value,
-                        'qty': round(qty, 4),
-                        'order_id': order.id,
-                        'status': order.status.value
-                    })
-                except Exception as e:
-                    results['skipped'].append({
-                        'symbol': symbol,
-                        'reason': str(e)
-                    })
-            
+                plan.append({
+                    'symbol': symbol,
+                    'side': side,
+                    'side_value': side.value,
+                    'qty': round(qty, 4),
+                    'est_price': mid_price,
+                    'est_value': abs(trade_value),
+                    'target_weight': target_weight,
+                    'current_weight': current_weight,
+                })
+
             total_turnover += turnover
-        
+
+        # ---- live submission -------------------------------------------------
+        if not dry_run and plan:
+            # 1. never submit into a broken API
+            ok, err = self._preflight_api_ok(preflight_retries, preflight_delay)
+            if not ok:
+                results['aborted'] = f'api_unhealthy: {err}'
+                results['plan'] = plan  # keep the plan for the audit log
+                results['turnover'] = 0.0
+                results['portfolio_value'] = account.portfolio_value
+                logger.error(f"Rebalance ABORTED - no orders placed, "
+                             f"Alpaca API not responding ({err}); "
+                             f"{len(plan)} planned orders left unsubmitted")
+                return results
+
+            # 2. clear stale unfilled orders from earlier runs
+            results['cancelled_stale'] = self._cancel_stale_orders(stale_minutes)
+
+            # 3. batched submission, sells first (buys use sale proceeds)
+            def _submit(batch: List[Dict[str, Any]]) -> None:
+                for item in batch:
+                    try:
+                        order = self.place_market_order(
+                            item['symbol'], item['qty'], item['side'])
+                        results['orders'].append({
+                            'symbol': item['symbol'],
+                            'side': item['side_value'],
+                            'qty': item['qty'],
+                            'order_id': order.id,
+                            'status': order.status.value,
+                        })
+                    except Exception as e:
+                        results['skipped'].append({
+                            'symbol': item['symbol'],
+                            'reason': f'Order submit failed: {e}'
+                        })
+
+            sells = [p for p in plan if p['side'] == OrderSide.SELL]
+            buys = [p for p in plan if p['side'] == OrderSide.BUY]
+            for group in (sells, buys):
+                for i in range(0, len(group), max(1, batch_size)):
+                    _submit(group[i:i + max(1, batch_size)])
+                    if i + max(1, batch_size) < len(group):
+                        time.sleep(batch_pause_s)
+
+            # 4. verify fills; cancel anything still floating
+            submitted_ids = {o['order_id'] for o in results['orders']
+                             if o.get('order_id')}
+            if submitted_ids and verify_seconds > 0:
+                logger.info(f"Verifying {len(submitted_ids)} submitted orders "
+                            f"after {verify_seconds:.0f}s...")
+                time.sleep(verify_seconds)
+                try:
+                    open_orders = {str(o.id): o for o in self.get_open_orders()}
+                except Exception as e:
+                    open_orders = {}
+                    logger.warning(f"Post-flight verification fetch failed: {e}")
+                for oid in submitted_ids:
+                    o = open_orders.get(str(oid))
+                    if o is None:
+                        continue  # closed / filled
+                    if float(getattr(o, 'filled_qty', 0) or 0) > 0:
+                        continue  # partly filled - leave it to work
+                    try:
+                        self.cancel_order(o.id)
+                        results['cancelled_unfilled'].append({
+                            'symbol': o.symbol, 'order_id': str(o.id),
+                            'status': o.status.value})
+                        logger.warning(f"Cancelled unfilled order after "
+                                       f"verification: {o.symbol} ({o.status.value})")
+                    except Exception as e:
+                        results['cancelled_unfilled'].append({
+                            'symbol': o.symbol, 'order_id': str(oid),
+                            'status': f'cancel_failed: {e}'})
+                results['still_open_after_verify'] = len(results['cancelled_unfilled'])
+
         results['turnover'] = total_turnover
         results['portfolio_value'] = account.portfolio_value
         return results

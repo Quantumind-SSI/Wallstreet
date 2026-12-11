@@ -103,7 +103,19 @@ python strategies/cli.py backtest run XLE QLD SPY \
 python strategies/nine_pass_validation.py
 ```
 
-### 4. Live Monitoring (alert daemon)
+### 4. Rebalance Execution Reliability
+
+`rebalance_to_target` (the single execution choke point used by both `cli.py position rebalance` and `strategy_runner.py`) is failure-safe against floating orders — orders accepted by the submit endpoint but never filled (this happened on 2026-12-11: 140 orders sat pending for 2.5h during an Alpaca API outage):
+
+1. **Pre-flight** — probes the account + orders endpoints; aborts before placing any order if Alpaca isn't answering
+2. **Pre-clean** — cancels stale zero-fill orders left by earlier runs
+3. **Batched submission** — chunks of `REBALANCE_BATCH_SIZE` (sells first, so buys have sale proceeds) instead of one burst
+4. **Post-flight** — waits `REBALANCE_VERIFY_SECONDS`, then cancels anything still unfilled
+5. **Watchdog** — `monitor_alerts.py` independently re-checks every poll: open unfilled orders older than `MONITOR_STUCK_ORDER_MINUTES` are alerted and auto-cancelled
+
+All knobs are in `.env.example`.
+
+### 5. Live Monitoring (alert daemon)
 
 ```bash
 cd strategies
@@ -138,7 +150,32 @@ Logs: `logs/monitor_alerts_YYYYMMDD.log` (service stdout/stderr in `logs/monitor
 
 **Optional web dashboard** (`strategies/web_monitor.py`, currently unloaded) if you ever want the visual version — FastAPI dashboard + JSON API on `http://127.0.0.1:8000`, separate launchd label `com.revenue.alpaca-monitor`.
 
-### 5. Walk-Forward Analysis
+### 6. Finance Blog (data-driven publishing)
+
+`strategies/blog_publisher.py` turns live system data into dated, factual posts — five scheduled slots per day, static HTML + Markdown, RSS:
+
+| Slot | When (ET) | Content |
+|---|---|---|
+| `pre_market` | 08:30 Mon–Fri | Prior-session universe recap, pre-market quotes, book snapshot, day's plan |
+| `market_open` | 09:35 Mon–Fri | Opening gaps, entry-gate alignment of top holdings, last rebalance outcome |
+| `midday` | 12:00 Mon–Fri | Movers, portfolio day progress, verbatim system alert digest |
+| `post_market` | 16:15 Mon–Fri | P&L, winners/losers, exposure/margin, fills, gate outcome, book structure |
+| `weekly_review` | Sat 09:00 | 7-day performance, universe weekly moves, momentum-vs-trend evaluation |
+
+```bash
+cd strategies
+python blog_publisher.py post --slot post_market          # publish one
+python blog_publisher.py post --slot post_market --dry-run # preview, write nothing
+python blog_publisher.py --cron                            # cron lines
+./cron_setup.sh install                                     # includes blog slots
+```
+
+- Output: `docs/blog/` — `posts/<date>-<slot>.html` + `.md`, `index.html`, `rss.xml`, `posts.json`; GitHub-Pages ready (Settings → Pages → source: `main` / `docs`)
+- **Every number is sourced**: Alpaca bars/quotes/account/orders, execution logs (entry gate), the alert log, or the review JSON. Quotes failing validation (bad bid/ask, implausible gaps) are excluded and disclosed in the post
+- Privacy: `BLOG_PORTFOLIO_MODE=aggregate` (default: counts, percentages, weights, per-position P&L — no absolute account balances), `full` (absolute figures), `market` (market data only)
+- Styling/titles via `BLOG_TITLE`, `BLOG_AUTHOR`, `BLOG_BASE_URL`, `BLOG_UNIVERSE`, `BLOG_WATCHLIST_SIZE`
+
+### 7. Walk-Forward Analysis
 ```bash
 python strategies/cli.py backtest walk-forward XLE \
   --start 2025-12-01 --end 2026-07-31 \

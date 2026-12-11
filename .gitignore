@@ -42,6 +42,7 @@ build/
 
 # Data / results
 *.json
+!docs/blog/posts.json
 nine_pass_results/
 strategy_results_*.json
 

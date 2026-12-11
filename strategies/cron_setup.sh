@@ -26,7 +26,24 @@ mkdir -p "$LOG_DIR"
 # CRON JOB DEFINITIONS
 # =============================================================================
 
-read -r -d '' CRON_JOBS <<'EOF' || true
+# -----------------------------------------------------------------------------
+# FINANCE BLOG PUBLISHING (data-driven posts: pre_market 08:30, market_open
+# 09:35, midday 12:00, post_market 16:15 Mon-Fri; weekly_review Sat 09:00 ET)
+# Each run writes docs/blog/posts/<date>-<slot>.html and rebuilds index/rss
+# -----------------------------------------------------------------------------
+read -r -d '' CRON_JOBS_BLOG <<'EOF' || true
+TZ=America/New_York
+
+30 8 * * 1-5 cd PROJECT_DIR && source $VENV_ACTIVATE && python blog_publisher.py post --slot pre_market >> LOG_DIR/blog_premarket_$(date +\%Y\%m\%d).log 2>&1
+35 9 * * 1-5 cd PROJECT_DIR && source $VENV_ACTIVATE && python blog_publisher.py post --slot market_open >> LOG_DIR/blog_open_$(date +\%Y\%m\%d).log 2>&1
+0 12 * * 1-5 cd PROJECT_DIR && source $VENV_ACTIVATE && python blog_publisher.py post --slot midday >> LOG_DIR/blog_midday_$(date +\%Y\%m\%d).log 2>&1
+15 16 * * 1-5 cd PROJECT_DIR && source $VENV_ACTIVATE && python blog_publisher.py post --slot post_market >> LOG_DIR/blog_eod_$(date +\%Y\%m\%d).log 2>&1
+0 9 * * 6 cd PROJECT_DIR && source $VENV_ACTIVATE && python blog_publisher.py post --slot weekly_review >> LOG_DIR/blog_weekly_$(date +\%Y\%m\%d).log 2>&1
+EOF
+CRON_JOBS_BLOG="${CRON_JOBS_BLOG//PROJECT_DIR/$PROJECT_DIR}"
+CRON_JOBS_BLOG="${CRON_JOBS_BLOG//LOG_DIR/$LOG_DIR}"
+CRON_JOBS_BLOG="${CRON_JOBS_BLOG//\$VENV_ACTIVATE/$VENV_ACTIVATE}"
+
 # =============================================================================
 # OPENBB REVENUE STRATEGIES - AUTOMATED TRADING SCHEDULE
 # All times in ET (Eastern Time) - adjust TZ if needed
@@ -122,12 +139,19 @@ EOF
 install_cron() {
     local schedule="${1:-full}"
     local jobs=""
-    
+    local blog_jobs="$CRON_JOBS_BLOG"
+
+    if [[ "${2:-}" == "noblog" ]]; then
+        blog_jobs=""
+    fi
+
     if [[ "$schedule" == "simple" ]]; then
         jobs="$CRON_JOBS_SIMPLE"
     else
         jobs="$CRON_JOBS"
     fi
+
+    jobs="$blog_jobs$jobs"
     
     # Create temporary cron file
     local temp_cron=$(mktemp)

@@ -35,7 +35,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, is_dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set
 
@@ -61,6 +61,11 @@ MARGIN_ALERT_LEVEL = float(os.getenv('MONITOR_MARGIN_ALERT_LEVEL', '150'))
 POSITION_LOSS_PCT = float(os.getenv('MONITOR_POSITION_LOSS_PCT', '0.15'))
 DIGEST_HOUR = int(os.getenv('MONITOR_DIGEST_HOUR', '16'))  # machine local time
 ALERT_COOLDOWN_S = float(os.getenv('MONITOR_ALERT_COOLDOWN_S', '300'))
+# Stuck-order watchdog: open, unfilled orders older than this are cancelled
+# (safety assumption: this system only places DAY market orders - any open
+# order that cannot fill within minutes is floating, not waiting)
+STUCK_ORDER_MINUTES = float(os.getenv('MONITOR_STUCK_ORDER_MINUTES', '10'))
+AUTOCANCEL_STUCK = os.getenv('MONITOR_AUTOCANCEL_STUCK', 'true').lower() == 'true'
 
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '')
@@ -269,6 +274,53 @@ class AlertDaemon:
             )
         return None
 
+    # -- stuck-order watchdog ------------------------------------------------
+
+    def _stuck_order_watchdog(self) -> None:
+        """
+        Catch floating orders: open, zero-fill orders older than
+        STUCK_ORDER_MINUTES. Alerts, and by default auto-cancels them once per
+        episode (the rebalance path already cancels in-line; this is the
+        backstop for orders that float without a rebalance running).
+        """
+        try:
+            open_orders = self.client.get_open_orders()
+        except Exception as e:
+            logger.warning(f"Stuck-order watchdog: could not fetch open orders: {e}")
+            return
+        now = datetime.now(timezone.utc)
+        stuck = []
+        for o in open_orders:
+            filled = float(getattr(o, 'filled_qty', 0) or 0)
+            submitted = getattr(o, 'submitted_at', None)
+            if filled > 0 or submitted is None:
+                continue
+            try:
+                age_min = (now - submitted).total_seconds() / 60.0
+            except TypeError:
+                continue
+            if age_min >= STUCK_ORDER_MINUTES:
+                stuck.append((o, age_min))
+
+        if not stuck:
+            self.clear('stuck_orders')
+            return
+
+        preview = ", ".join(
+            f"{o.symbol} ({age_min:.0f}m)" for o, age_min in stuck[:8])
+        note = ''
+        if AUTOCANCEL_STUCK and not self._active.get('stuck_orders'):
+            try:
+                n = self.client.cancel_all_orders()
+                if n:
+                    note = f" - auto-cancelled {n} order(s)"
+                    logger.warning(f"Auto-cancelled {n} stuck order(s)")
+            except Exception as e:
+                logger.warning(f"Auto-cancel of stuck orders failed: {e}")
+        self.alert('stuck_orders',
+                   f"[ORDER] {len(stuck)} open order(s) unfilled for "
+                   f">{STUCK_ORDER_MINUTES:.0f} min: {preview}{note}")
+
     # -- evaluation ---------------------------------------------------------
 
     def poll_once(self) -> Dict[str, Any]:
@@ -336,6 +388,9 @@ class AlertDaemon:
                 lines.append(f"  {o.symbol} {side} {float(o.filled_qty or 0):,.4f} @ {price}")
             self.alert('new_fills', "\n".join(lines), cooldown_s=60.0)
         self._fills_baseline = fills_today
+
+        # -- floating-order watchdog -----------------------------------------
+        self._stuck_order_watchdog()
 
         # -- position-level losses ------------------------------------------
         for p in pos_list:

@@ -8,7 +8,6 @@ __pycache__/
 env/
 venv/
 .venv
-.env
 .python-version
 ruff_cache/
 .ruff_cache/
@@ -30,7 +29,6 @@ logs/
 *.log
 
 # IDE
-.vscode/
 .idea/
 *.code-workspace
 
@@ -53,3 +51,5 @@ OpenBB/
 *.key
 *.pem
 secrets/
+config.bat
+node_modules

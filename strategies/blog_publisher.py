@@ -113,8 +113,31 @@ class BlogData:
         self._quotes: Dict[str, Dict[str, Any]] = {}
         self._intraday: Dict[str, List[Dict[str, Any]]] = {}
         self._portfolio: Optional[Dict[str, Any]] = None
+        self._names: Dict[str, str] = {}
         self._load_portfolio()
         self._load_all()
+        self._load_names()
+
+    def _load_names(self) -> None:
+        """Asset display names for every symbol the posts may mention."""
+        try:
+            names = self.client.get_asset_names(self._bar_symbols())
+            self._names.update({k.upper(): v for k, v in names.items()})
+        except Exception as ex:
+            logger.warning(f"asset names unavailable: {ex}")
+
+    def name(self, symbol: str) -> str:
+        """'Alphabet Inc. (GOOGL)' - falls back to the bare ticker."""
+        symbol = str(symbol).upper()
+        if symbol not in self._names:
+            try:
+                self._names.update(
+                    {k.upper(): v for k, v in
+                     self.client.get_asset_names([symbol]).items()})
+            except Exception:
+                pass
+        name = self._names.get(symbol)
+        return f"{name} ({symbol})" if name else symbol
 
     def _bar_symbols(self) -> List[str]:
         """Universe plus the largest holdings - the gate table needs those bars."""
@@ -437,7 +460,8 @@ def build_pre_market(d: BlogData) -> Dict[str, Any]:
     if len(prior) >= 2:
         spy = prior[-1]
         spy_prev = prior[-2]
-        spy_note = (f"SPY closed {money(spy['c'])} ({pct((spy['c']/spy_prev['c']-1)*100)}) "
+        spy_note = (f"{d.name('SPY')} closed {money(spy['c'])} "
+                    f"({pct((spy['c']/spy_prev['c']-1)*100)}) "
                     f"on volume {spy['v']:,.0f}.")
 
     rows = []
@@ -446,7 +470,7 @@ def build_pre_market(d: BlogData) -> Dict[str, Any]:
         if len(bars) < 2:
             continue
         last, prev = bars[-1], bars[-2]
-        rows.append([sym, money(last['c']), _signed((last['c'] / prev['c'] - 1) * 100),
+        rows.append([d.name(sym), money(last['c']), _signed((last['c'] / prev['c'] - 1) * 100),
                      f"{last['v']:,.0f}"])
     sections.append(('Prior Session — Universe Recap', table(
         ['Symbol', 'Close', 'Change %', 'Volume'], rows, right_cols={1, 2, 3})))
@@ -460,7 +484,7 @@ def build_pre_market(d: BlogData) -> Dict[str, Any]:
             bad_quotes.append(sym)
             continue
         prior_close = bars[-1]['c']
-        q_rows.append([sym, money(mid), _signed((mid / prior_close - 1) * 100)])
+        q_rows.append([d.name(sym), money(mid), _signed((mid / prior_close - 1) * 100)])
     quote_note = (f"<p class=\"dim\">Ignored {len(bad_quotes)} quote(s) that failed "
                   f"validation ({', '.join(bad_quotes)}).</p>" if bad_quotes else '')
     sections.append(('Pre-Market Quotes vs Prior Close', table(
@@ -518,7 +542,7 @@ def build_market_open(d: BlogData) -> Dict[str, Any]:
         same_day = last['t'] == today.isoformat()
         if not same_day:
             continue
-        rows.append([sym, money(prev['c']), money(last['o']),
+        rows.append([d.name(sym), money(prev['c']), money(last['o']),
                      _signed((last['o'] / prev['c'] - 1) * 100),
                      _signed((last['c'] / last['o'] - 1) * 100),
                      f"{last['v']:,.0f}"])
@@ -535,7 +559,7 @@ def build_market_open(d: BlogData) -> Dict[str, Any]:
             if mid is None or len(bars) < 1:
                 skipped.append(sym)
                 continue
-            q_rows.append([sym, money(bars[-1]['c']), money(mid),
+            q_rows.append([d.name(sym), money(bars[-1]['c']), money(mid),
                            _signed((mid / bars[-1]['c'] - 1) * 100)])
         note = ('<p class="dim">Same-session daily bars are not yet available on '
                 'this data plan; showing latest quotes vs the last completed close.'
@@ -550,9 +574,9 @@ def build_market_open(d: BlogData) -> Dict[str, Any]:
         rows = []
         for a in align:
             if a.get('no_data'):
-                rows.append([a['symbol'], '—', '—', 'NO DATA', '—'])
+                rows.append([d.name(a['symbol']), '—', '—', 'NO DATA', '—'])
             else:
-                rows.append([a['symbol'], money(a['close']),
+                rows.append([d.name(a['symbol']), money(a['close']),
                              _signed(a['vs_sma20_pct']),
                              'PASS' if a.get('pass') else 'BLOCK',
                              _signed(a.get('upnl_pct', 0))])
@@ -608,7 +632,7 @@ def build_midday(d: BlogData) -> Dict[str, Any]:
 
     movers = d.intraday_day_change()
     if movers:
-        rows = [[m['symbol'], money(m['last']), _signed(m['change_pct']),
+        rows = [[d.name(m['symbol']), money(m['last']), _signed(m['change_pct']),
                  str(m['bars'])] for m in movers]
         sections.append(('Intraday Movers (15-minute bars)', table(
             ['Symbol', 'Last', 'Day %', 'Bars'], rows, right_cols={1, 2, 3})))
@@ -621,7 +645,7 @@ def build_midday(d: BlogData) -> Dict[str, Any]:
             if mid is None or len(bars) < 1:
                 skipped.append(sym)
                 continue
-            q_rows.append([sym, money(mid),
+            q_rows.append([d.name(sym), money(mid),
                           _signed((mid / bars[-1]['c'] - 1) * 100)])
         q_rows.sort(key=lambda r: float(str(r[2]).split()[-1].rstrip('%')), reverse=True)
         note = ('<p class="dim">Intraday bars are not available on this data plan; '
@@ -635,7 +659,7 @@ def build_midday(d: BlogData) -> Dict[str, Any]:
         pf = d.portfolio()
         pos = pf.get('positions', [])
         top_moved = sorted(pos, key=lambda p: abs(p['upnl_pct']), reverse=True)[:8]
-        rows = [[p['symbol'], money(p['current']), _signed(p['upnl_pct']),
+        rows = [[d.name(p['symbol']), money(p['current']), _signed(p['upnl_pct']),
                  _signed(p['upnl'])] for p in top_moved]
         hist = d.equity_history()
         today_pts = [h for h in hist if h['t'][:10] == today.isoformat()]
@@ -698,7 +722,7 @@ def build_post_market(d: BlogData) -> Dict[str, Any]:
 
     if pos:
         top = sorted(pos, key=lambda p: p['upnl'], reverse=True)
-        rows = [[p['symbol'], money(p['entry']), money(p['current']),
+        rows = [[d.name(p['symbol']), money(p['entry']), money(p['current']),
                  money(p['mv']), _signed(p['upnl']), _signed(p['upnl_pct'])]
                 for p in top[:5] + top[-5:]]
         sections.append(('Best and Worst Performers (unrealized)', table(
@@ -711,7 +735,7 @@ def build_post_market(d: BlogData) -> Dict[str, Any]:
         if len(bars) < 2:
             continue
         last, prev = bars[-1], bars[-2]
-        universe_rows.append([sym, money(prev['c']), money(last['c']),
+        universe_rows.append([d.name(sym), money(prev['c']), money(last['c']),
                               _signed((last['c'] / prev['c'] - 1) * 100),
                               f"{last['v']:,.0f}",
                               f"{(last['h'] - last['l']) / last['l'] * 100:.1f}%"])
@@ -733,7 +757,7 @@ def build_post_market(d: BlogData) -> Dict[str, Any]:
             ('Orders', str(len(orders))),
             ('Stale Cancelled', str(len(res.get('cancelled_stale', [])))),
             ('Unfilled > Verify', str(res.get('still_open_after_verify', 0))),
-        ]) + (f"<p>Blocked names (sample): {e(', '.join(b['symbol'] for b in blocked[:12]))}"
+        ]) + (f"<p>Blocked names (sample): {e(', '.join(d.name(b['symbol']) for b in blocked[:12]))}"
               f"{'…' if len(blocked) > 12 else ''}.</p>" if blocked else '')))
 
     if pos:
@@ -795,7 +819,7 @@ def build_weekly_review(d: BlogData) -> Dict[str, Any]:
         week = bars[-6:]
         chg = (week[-1]['c'] / week[0]['c'] - 1) * 100
         vol = sum(b['v'] for b in week)
-        rows.append([sym, money(week[-1]['c']), _signed(chg), f"{vol:,.0f}"])
+        rows.append([d.name(sym), money(week[-1]['c']), _signed(chg), f"{vol:,.0f}"])
     if rows:
         sections.append(('Universe — Weekly Performance', table(
             ['Symbol', 'Close', 'Week %', 'Volume (6d)'], rows, right_cols={1, 2, 3})))

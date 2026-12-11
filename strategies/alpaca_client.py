@@ -413,6 +413,19 @@ class AlpacaExecutionClient:
     # MARKET DATA
     # =========================================================================
     
+    def get_asset_names(self, symbols: List[str]) -> Dict[str, str]:
+        """Tradable-asset names for symbols (best effort, per symbol)."""
+        names: Dict[str, str] = {}
+        for sym in symbols:
+            try:
+                asset = self.trading_client.get_asset(sym.upper())
+                name = getattr(asset, 'name', None)
+                if name:
+                    names[sym.upper()] = str(name)
+            except Exception:
+                continue
+        return names
+
     def get_latest_quote(self, symbols: List[str]) -> Dict[str, Dict]:
         """Get latest bid/ask for symbols."""
         try:

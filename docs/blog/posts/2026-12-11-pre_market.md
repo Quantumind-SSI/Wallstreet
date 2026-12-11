@@ -5,7 +5,7 @@ tags: [pre-market, market-data]
 summary: Universe recap, pre-market gaps, book snapshot, and the day's plan.
 ---
 
-<p>SPY closed $703.50 (-2.93%) on volume 69,674,969. Pre-market brief for Friday, December 11, 2026. All figures sourced from Alpaca market data before the session.</p>
+<p>State Street SPDR S&amp;P 500 ETF Trust (SPY) closed $703.50 (-2.93%) on volume 69,674,969. Pre-market brief for Friday, December 11, 2026. All figures sourced from Alpaca market data before the session.</p>
 
 ## Prior Session — Universe Recap
 
